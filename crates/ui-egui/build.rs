@@ -1,5 +1,5 @@
 //! Embeds the optional craft-fonts UI fonts (storytold/craft-fonts) when `CRAFT_FONTS_DIR` points
-//! at a checkout: Inter for the interface (from its Latin catalog) and the CJK and Arabic
+//! at a checkout: Inter for the interface (from its Latin catalog) and the CJK, Arabic and Georgian
 //! faces; without it `CRAFT_FONTS` is empty and the UI uses egui's and the system's fonts. The
 //! recipe follows craft-fonts' `docs/integration.md`; no font file is committed here. The Latin
 //! faces are embedded without their Private Use Area ([`without_private_use`]).
