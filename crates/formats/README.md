@@ -43,7 +43,8 @@ degenerate are refused (MikkTSpace crashes on them).
 ### Mesh export (`mesh_export`)
 
 ```rust
-pub fn obj_bytes(mesh: &Mesh, name: &str) -> Vec<u8>;
+pub fn obj_bytes(mesh: &Mesh, name: &str) -> Result<Vec<u8>>;
+pub fn obj_with_mtl(mesh: &Mesh, name: &str, stem: &str, textures: &[Vec<ExportedFile>]) -> Result<(Vec<u8>, NamedFiles)>;
 pub fn glb_bytes(mesh: &Mesh, name: &str, textures: &[GlbTextures]) -> Result<Vec<u8>>;
 pub fn glb_export_options() -> ExportOptions;                     // render GlbTextures with these
 pub struct GlbTextures { pub base_color, pub orm, pub normal, pub emissive: Option<Vec<u8>> }  // PNG
@@ -52,6 +53,9 @@ pub fn usd_export_options() -> ExportOptions;                     // render each
 pub enum UsdFormat { Usda, Usdc, Usdz }
 pub struct UsdExport { pub bytes: Vec<u8>, pub textures: Vec<(String, Vec<u8>)> }  // textures: usda/usdc only
 ```
+
+OBJ export propagates shared writer validation and limit errors rather than returning empty bytes.
+An unsuccessful OBJ export returns no material library or texture files.
 
 USD: one `Mesh` prim (vertex normals and `primvars:st`, `subdivisionScheme = "none"`), one
 `materialBind` GeomSubset per material when there are several, and a UsdPreviewSurface material
@@ -78,24 +82,30 @@ pub fn preset_from_json(json: &str) -> Result<ExportPreset>;
 pub fn preset_to_json(preset: &ExportPreset) -> Result<String>;
 ```
 
-- `ExportPreset { name, maps: Vec<MapSpec> }`, `MapSpec { file, format, bit_depth, channels: Vec<(Dest, SourceRef)> }`
+- `ExportPreset { name, maps: Vec<MapSpec> }`, `MapSpec { file, format, bit_depth, channels: Vec<(Dest, SourceRef)>, inverted: Vec<Dest> }`
   (serde JSON, so presets can be user files).
 - `Dest`: `R G B A` or `L` (gray; `L` + `A` = gray + alpha).
 - `SourceRef`: `Channel { channel, component }` (`Normal` = the **final** normal in the export
   normal format), `Virtual { map, component }` (`NormalOpenGl`, `NormalDirectX`, `Glossiness` =
   1 − roughness, `AoMixed` = baked AO × AO channel, `F0` = 0.08 × specular level),
   `Baked { map, component }`, `Constant(f32)`.
-- `ExportOptions { preset, format_override, bit_depth_override, padding, size, normal_format }`;
-  `Padding::{None, Dilation(n), DilationDefault(n), Infinite}`; `size` must be a power of two
+- `ExportOptions::new(preset)` accepts format and bit-depth overrides, per-map settings in
+  `maps`, dithering, padding, size and normal format.
+  `Padding::{None, Dilation(n), DilationDefault(n), DilationDiffusion(n), Infinite}`; `size` must be a power of two
   (box filter down, bilinear up).
 - File templates: `$project`, `$mesh`, `$textureSet`, `$channel`, `$colorSpace`; names are
   sanitized to `[A-Za-z0-9_.-]` (reserved device names get a `_` prefix); case-insensitive
   collisions get `_2`, `_3`, … plus a warning.
 - A map is written only when one of its sources has data in the texture set (channel present,
   map baked, …); alpha from a missing channel is dropped.
-- Formats: PNG 8/16, JPEG 8 (q 95), TGA 8, TIFF 8/16, BMP 8, WebP 8 (lossless), EXR 16f/32f
-  (`Y`, `YA`, `RGB`, `RGBA`, ZIP), HDR 32f. Color maps are sRGB in 8/16-bit and linear in float
-  formats; data maps are linear; height is stored as `h · 0.5 + 0.5`.
+- Formats: PNG 8/16, JPEG 8 (q 95), JNG 8 (JPEG colour, deflate alpha), PGM 8/16 (gray; colour
+  becomes luminance), TGA 8, TIFF 8/16/32f, BMP 8, WebP 8 (lossless), PSD 8/16 (merged image, no
+  layers; alpha is an extra alpha channel, not transparency), EXR 16f/32f (`Y`, `YA`, `RGB`, `RGBA`, ZIP), HDR 32f. 8-bit files can be dithered
+  (`ExportOptions::dither`, an 8×8 ordered pattern). When `ExportOptions::color_space` is unset,
+  color maps default to sRGB in integer files and linear Rec.709 in float files. An explicit
+  override can select another supported space. PGM writes sRGB or linear Rec.709 luminance and
+  falls back to linear Rec.709 when an ACES space is requested. Data maps are linear, and height
+  is stored as `h · 0.5 + 0.5`.
 - Final normal: Sobel normal from the height channel (strength = `height_strength`; with 1, a
   height change of 1 over 1/16 of the texture width tilts 45°; `+Y` up the image), combined with
   the normal channel, then with the baked normal map, by Reoriented Normal Mapping. DirectX
@@ -105,7 +115,7 @@ Built-in presets:
 
 | Preset | Files (`$mesh_$textureSet_…`) |
 |---|---|
-| Document channels + Normal + AO | one per document channel (`$channel`), plus `normal` and `ambientOcclusion` (mixed) |
+| Document channels + Normal + AO (No Alpha) | one per document channel (`$channel`), plus `normal` and `ambientOcclusion` (mixed) |
 | glTF PBR Metal Roughness | `BaseColor` (sRGB, A = opacity), `OcclusionRoughnessMetallic`, `Normal` (OpenGL), `Emissive` (if present) |
 | Unreal Engine (Packed) | `BaseColor`, `OcclusionRoughnessMetallic`, `Normal` (DirectX) |
 | Unity HDRP (Mask Map) | `BaseMap`, `MaskMap` (R metal, G AO, B detail = 0, A smoothness), `Normal` (OpenGL) |
@@ -128,6 +138,8 @@ pub fn save_project_bytes(pf: &ProjectFile) -> Result<Vec<u8>>;
 pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile>;
 pub fn save_project(path: &Path, pf: &ProjectFile) -> Result<()>;   // native, atomic
 pub fn load_project(path: &Path) -> Result<ProjectFile>;            // native
+pub fn set_project_open_limit_gib(limit_gib: u32);                 // subsequent loads, minimum 1 GiB
+pub fn project_open_limit_gib() -> u32;
 ```
 
 `.tcraft` layout (zip, deflate):
@@ -150,10 +162,31 @@ tile-resolution overrides. Older projects load their stored bake pixels as-is, w
 the old layout; their appearance may change until rebaked. Painted layers and cage/skew correction
 maps retain their working atlas layout.
 
+Project format version 3 stores baked bent normal maps in tangent space (OpenGL green, like the
+normal map). Version 2 and older files held them in world space: loading drops those maps, keeps
+the bake settings and warns that the Bent Normals map needs a re-bake.
+
 Loading runs `Project::validate`, refuses a newer `format_version` (`FormatError::NewerVersion`),
 checks every tile against its texture set's resolution and component count, rejects repeated or
-out-of-range tiles and trailing data, drops pixels of layers that are in no stack, and caps the
-total decompressed size at 8 GiB.
+out-of-range tiles and trailing data, and drops pixels of layers that are in no stack. Total
+decompressed project data is limited to 8 GiB by default. Settings › Project › Max project size on
+open changes this limit, in GiB, independently of the save CPU and RAM preferences. Each load keeps
+the limit it started with; individual resource, mesh, image and entry-count limits still apply.
+The limit counts file data, including binary headers and tile coordinates, rather than peak process
+memory. Saves and autosaves are not refused by this open limit; raise it to reopen a larger project.
+
+Opening checks the sum of all declared ZIP payload sizes before decompression, including unknown
+entries, and checks actual reads against the same limit independently. Overlapping ZIP entries are
+rejected. ZIP indexing is restricted to the final 32 MiB with a 64 MiB read allowance before the
+100,000-entry limit can be checked. Baked-map dimensions must agree with the entry size; float data
+is read in bounded chunks with fallible allocation. Nested archives are not recursively extracted
+by the project reader. Subsequent image and mesh decoding has separate format-specific limits;
+the project-open limit is not a combined budget for those decoded assets or the application's heap.
+
+Native saves compress entries in parallel within the configured CPU allowance and an estimated
+in-flight byte budget. Stored resources and entries larger than that budget stream directly into
+the destination without a whole-entry temporary buffer. The save RAM percentage is an estimate,
+excluding compressor, allocator and project-snapshot overhead; it is not a peak process memory cap.
 
 Unreadable bake settings fall back to defaults field by field while readable settings and project
 content are retained. Legacy baked-map filenames remain readable; unsupported baked-map types are
